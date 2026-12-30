@@ -48,6 +48,10 @@ docker compose -p replaygate up -d --build
 python scripts\smoke_test.py --url http://127.0.0.1:8080
 ```
 
+GitHub Actions 的 `test` 与 `docker-compose` 两个 job 已在 Ubuntu Runner 上通过：
+后者实际执行了上面的 Dockerfile 构建、`docker compose up -d --build`、`/readyz` 等待、
+HTTP 冒烟和 Worker 指标检查（[首次绿灯运行](https://github.com/Huhuhuc/ReplayGate/actions/runs/52747994194)）。
+
 服务与端口：
 
 | 服务 | 宿主机端口 | 说明 |
