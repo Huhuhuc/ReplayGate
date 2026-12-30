@@ -1,0 +1,97 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_DATABASE: replaygate_test
+          MYSQL_USER: replaygate
+          MYSQL_PASSWORD: replaygate
+          MYSQL_RANDOM_ROOT_PASSWORD: "yes"
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 --silent"
+          --health-interval=3s --health-timeout=5s --health-retries=40
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=2s --health-timeout=3s --health-retries=20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Build GameNet replay verifier
+        run: |
+          git clone --depth 1 https://github.com/Huhuhuc/GameNet.git ../GameNet
+          cmake -S ../GameNet -B ../GameNet/build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
+          cmake --build ../GameNet/build --target replay -j 2
+      - name: Vet and test
+        env:
+          TEST_MYSQL_DSN: "replaygate:replaygate@tcp(127.0.0.1:3306)/replaygate_test?parseTime=true&loc=UTC&charset=utf8mb4"
+          TEST_REDIS_ADDR: "127.0.0.1:6379"
+          TEST_REPLAY_BIN: "${{ github.workspace }}/../GameNet/build/replay"
+        run: |
+          go vet ./...
+          go test -v ./...
+          go build -trimpath -o /tmp/replaygate ./cmd/replaygate
+      - name: Smoke test a running server
+        env:
+          MYSQL_DSN: "replaygate:replaygate@tcp(127.0.0.1:3306)/replaygate_test?parseTime=true&loc=UTC&charset=utf8mb4"
+          REDIS_ADDR: "127.0.0.1:6379"
+          LISTEN_ADDR: "127.0.0.1:8080"
+          REPLAY_BIN: "${{ github.workspace }}/../GameNet/build/replay"
+          ARTIFACT_DIR: "${{ runner.temp }}/replaygate-artifacts"
+          RATE_LIMIT_RPS: "10000"
+          RATE_LIMIT_BURST: "10000"
+        run: |
+          /tmp/replaygate all > /tmp/replaygate.log 2>&1 &
+          for i in $(seq 1 30); do
+            curl -fsS http://127.0.0.1:8080/readyz >/dev/null && break
+            sleep 1
+          done
+          python3 scripts/smoke_test.py --url http://127.0.0.1:8080
+          cat /tmp/replaygate.log | tail -n 20
+
+  docker-compose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and start Compose stack
+        run: docker compose -p replaygate up -d --build
+      - name: Wait for API readiness
+        run: |
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:8080/readyz >/dev/null; then
+              exit 0
+            fi
+            sleep 2
+          done
+          docker compose -p replaygate logs --no-color
+          exit 1
+      - name: Smoke test Docker Compose stack
+        run: |
+          python3 scripts/smoke_test.py --url http://127.0.0.1:8080
+          curl -fsS http://127.0.0.1:9091/metrics | grep -q 'replaygate_lease_reclaims_total'
+      - name: Logs on failure
+        if: failure()
+        run: docker compose -p replaygate logs --no-color api worker mysql redis
+      - name: Stop stack
+        if: always()
+        run: docker compose -p replaygate down -v
